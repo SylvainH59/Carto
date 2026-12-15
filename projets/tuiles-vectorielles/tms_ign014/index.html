@@ -2,7 +2,7 @@
 <html lang="fr">
   <head>
     <meta charset="UTF-8">
-    <title>BDTOPO TMS - Bâtiments et éoliennes animées en 3D avec Three.js</title>
+    <title>BDTOPO TMS - Bâtiments, ponts et éoliennes animées en 3D avec Three.js</title>
 
     <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.3.0/dist/maplibre-gl.css" />
     <script src="https://unpkg.com/maplibre-gl@5.3.0/dist/maplibre-gl.js"></script>
@@ -421,6 +421,185 @@
       }
 
       // --------------------------------------------------
+      // PONTS SCHEMATIQUES EN 3D
+      // --------------------------------------------------
+
+      const BRIDGE_MIN_ZOOM = 15;
+      const BRIDGE_HEIGHT = 6;
+      const BRIDGE_WIDTH = 7;
+      const BRIDGE_THICKNESS = 0.6;
+      const RAMP_LENGTH = 20;
+      const BRIDGE_LINE_WIDTH = 0.6;
+      const BRIDGE_DECK_COLOR = 0xd3d3d3;
+      const BRIDGE_ROAD_COLOR = 0x000000;
+
+      // Plusieurs noms possibles selon le schéma des tuiles IGN.
+      const bridgePosition = [
+        'to-number',
+        ['coalesce', ['get', 'position_par_rapport_au_sol'],
+          ['get', 'pos_sol'], ['get', 'position_par_rapport_au_sol_du_troncon'],
+          ['get', 'Position par rapport au sol'], 0],
+        0
+      ];
+      const bridgeFilter = ['==', bridgePosition, 1];
+      const bridgeScene = new THREE.Scene();
+      const bridgeCamera = new THREE.Camera();
+      const bridgeOrigin = maplibregl.MercatorCoordinate.fromLngLat([2.74223, 49.85253], 0);
+      let bridgeSignature = null;
+      let originalRoadFilter;
+      let roadIsFiltered = false;
+
+      function clearBridges() {
+        for (const mesh of [...bridgeScene.children]) {
+          bridgeScene.remove(mesh);
+          mesh.geometry.dispose();
+          mesh.material.dispose();
+        }
+      }
+
+      function addBridgeMesh(coords) {
+        // Coordonnées locales en mètres : évite les erreurs de précision GPU.
+        const scale = bridgeOrigin.meterInMercatorCoordinateUnits();
+        const points = [];
+        for (const coord of coords) {
+          const p = maplibregl.MercatorCoordinate.fromLngLat(coord, 0);
+          const v = new THREE.Vector2((p.x - bridgeOrigin.x) / scale,
+            (p.y - bridgeOrigin.y) / scale);
+          if (!points.length || v.distanceTo(points[points.length - 1]) > 0.01) points.push(v);
+        }
+        if (points.length < 2) return;
+        const distances = [0];
+        for (let i = 1; i < points.length; i++) {
+          distances.push(distances[i - 1] + points[i].distanceTo(points[i - 1]));
+        }
+        const length = distances[distances.length - 1];
+        if (length < 0.1) return;
+        const ramp = Math.min(RAMP_LENGTH, length / 3);
+        const stations = [...new Set([...distances, ramp, length - ramp])].sort((a, b) => a - b);
+        const rows = stations.map(d => {
+          let i = 1;
+          while (i < distances.length - 1 && distances[i] < d) i++;
+          const t = (d - distances[i - 1]) / (distances[i] - distances[i - 1]);
+          const p = points[i - 1].clone().lerp(points[i], t);
+          const tangent = points[i].clone().sub(points[i - 1]).normalize();
+          if (Math.abs(d - distances[i]) < 0.001 && i < points.length - 1) {
+            tangent.add(points[i + 1].clone().sub(points[i]).normalize()).normalize();
+          }
+          const normal = new THREE.Vector2(-tangent.y, tangent.x);
+          const height = BRIDGE_HEIGHT * Math.min(1, d / ramp, (length - d) / ramp);
+          return { p, normal, height };
+        });
+
+        function makeStrip(width, color, deck) {
+          const vertices = [];
+          const indices = [];
+          const stride = deck ? 4 : 2;
+          for (const { p, normal, height } of rows) {
+            const left = p.clone().addScaledVector(normal, width / 2);
+            const right = p.clone().addScaledVector(normal, -width / 2);
+            const top = height + (deck ? 0.03 : 0.08);
+            vertices.push(left.x, left.y, top, right.x, right.y, top);
+            if (deck) {
+              const bottom = Math.max(0, top - BRIDGE_THICKNESS);
+              vertices.push(left.x, left.y, bottom, right.x, right.y, bottom);
+            }
+          }
+          function quad(a, b, c, d) { indices.push(a, b, c, a, c, d); }
+          for (let i = 0; i < rows.length - 1; i++) {
+            const a = i * stride;
+            const b = a + stride;
+            quad(a, a + 1, b + 1, b);
+            if (deck) {
+              quad(a, b, b + 2, a + 2);
+              quad(a + 1, a + 3, b + 3, b + 1);
+              quad(a + 2, b + 2, b + 3, a + 3);
+            }
+          }
+          if (deck) {
+            quad(0, 2, 3, 1);
+            const a = (rows.length - 1) * stride;
+            quad(a, a + 1, a + 3, a + 2);
+          }
+          const geometry = new THREE.BufferGeometry();
+          geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+          geometry.setIndex(indices);
+          const material = new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide });
+          bridgeScene.add(new THREE.Mesh(geometry, material));
+        }
+
+        makeStrip(BRIDGE_WIDTH, BRIDGE_DECK_COLOR, true);
+        makeStrip(BRIDGE_LINE_WIDTH, BRIDGE_ROAD_COLOR, false);
+      }
+
+      function updateBridges() {
+        if (!map.getLayer('ponts-3d')) return;
+        const active = map.getZoom() >= BRIDGE_MIN_ZOOM;
+        const lines = new Map();
+        if (active) {
+          const features = map.querySourceFeatures('bdtopo', {
+            sourceLayer: 'troncon_de_route',
+            filter: bridgeFilter
+          });
+          for (const feature of features) {
+            const g = feature.geometry;
+            const parts = g.type === 'LineString' ? [g.coordinates] :
+              g.type === 'MultiLineString' ? g.coordinates : [];
+            for (const part of parts) {
+              if (part.length < 2) continue;
+              const forward = JSON.stringify(part);
+              const backward = JSON.stringify([...part].reverse());
+              lines.set(forward < backward ? forward : backward, part);
+            }
+          }
+        }
+        const signature = JSON.stringify([...lines.keys()].sort());
+        if (signature !== bridgeSignature) {
+          clearBridges();
+          for (const coords of lines.values()) addBridgeMesh(coords);
+          bridgeSignature = signature;
+          map.triggerRepaint();
+        }
+        // Conserver les routes 2D tant que les ponts ne sont pas construits.
+        const hide = active && bridgeScene.children.length > 0;
+        if (hide !== roadIsFiltered) {
+          const groundFilter = ['!=', bridgePosition, 1];
+          map.setFilter('route', hide ? (originalRoadFilter ?
+            ['all', originalRoadFilter, groundFilter] : groundFilter) : originalRoadFilter);
+          roadIsFiltered = hide;
+        }
+      }
+
+      function initBridges() {
+        originalRoadFilter = map.getFilter('route') || null;
+        map.addLayer({
+          id: 'ponts-3d',
+          type: 'custom',
+          renderingMode: '3d',
+          onAdd: function (map, gl) {
+            this.renderer = new THREE.WebGLRenderer({ canvas: map.getCanvas(), context: gl });
+            this.renderer.autoClear = false;
+          },
+          render: function (gl, matrix) {
+            const scale = bridgeOrigin.meterInMercatorCoordinateUnits();
+            const local = new THREE.Matrix4().makeTranslation(bridgeOrigin.x, bridgeOrigin.y, 0)
+              .scale(new THREE.Vector3(scale, scale, scale));
+            bridgeCamera.projectionMatrix.fromArray(matrix.defaultProjectionData.mainMatrix).multiply(local);
+            this.renderer.resetState();
+            this.renderer.render(bridgeScene, bridgeCamera);
+          },
+          onRemove: function () {
+            clearBridges();
+            this.renderer.dispose();
+          }
+        });
+        updateBridges();
+        map.on('moveend', updateBridges);
+        map.on('sourcedata', event => {
+          if (event.sourceId === 'bdtopo' && event.isSourceLoaded) updateBridges();
+        });
+      }
+
+      // --------------------------------------------------
       // INITIALISATION DE LA CARTE
       // --------------------------------------------------
 
@@ -431,6 +610,9 @@
 
         // Initialiser le réglage de la hauteur des bâtiments
         initBuildingHeight();
+
+        // Initialiser les ponts
+        initBridges();
 
         // Initialiser les éoliennes
         updateWindTurbines();
