@@ -116,15 +116,24 @@
           "line-width": 3
         }
       },
-	  {
-        "id": "bati",
-        "type": "fill",
-        "source": "bdtopo",
-        "source-layer": "batiment",
-        "minzoom": 14,
-        "paint": {
-          "fill-color": "#f32b08"
-        }
+		{
+		  "id": "bati",
+		  "type": "fill-extrusion",
+		  "source": "bdtopo",
+		  "source-layer": "batiment",
+		  "minzoom": 14,
+		  "paint": {
+		    "fill-extrusion-color": "#f32b08",
+		    "fill-extrusion-height": [
+		      "max",
+		      0,
+		      ["to-number", ["get", "hauteur"], 0]
+		    ],
+		    "fill-extrusion-base": 0,
+		    "fill-extrusion-opacity": 1,
+		    "fill-extrusion-vertical-gradient": true
+		  }
+		}
       },{
 		"id": "eoliennes",
 		"type": "circle",
