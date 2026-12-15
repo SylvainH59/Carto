@@ -453,7 +453,7 @@
         for (const mesh of [...bridgeScene.children]) {
           bridgeScene.remove(mesh);
           mesh.geometry.dispose();
-          mesh.material.dispose();
+          for (const material of mesh.material) material.dispose();
         }
       }
 
@@ -475,7 +475,12 @@
         const length = distances[distances.length - 1];
         if (length < 0.1) return;
         const ramp = Math.min(RAMP_LENGTH, length / 3);
-        const stations = [...new Set([...distances, ramp, length - ramp])].sort((a, b) => a - b);
+        const rampStations = [];
+        for (let i = 0; i <= 8; i++) {
+          rampStations.push(ramp * i / 8, length - ramp * i / 8);
+        }
+        const stations = [...new Set([...distances, ...rampStations])]
+          .sort((a, b) => a - b);
         const rows = stations.map(d => {
           let i = 1;
           while (i < distances.length - 1 && distances[i] < d) i++;
@@ -486,49 +491,150 @@
             tangent.add(points[i + 1].clone().sub(points[i]).normalize()).normalize();
           }
           const normal = new THREE.Vector2(-tangent.y, tangent.x);
-          const height = BRIDGE_HEIGHT * Math.min(1, d / ramp, (length - d) / ramp);
+          const u = Math.max(0, Math.min(1, d / ramp, (length - d) / ramp));
+          const height = BRIDGE_HEIGHT * u * u * (3 - 2 * u);
           return { p, normal, height };
         });
 
-        function makeStrip(width, color, deck) {
-          const vertices = [];
-          const indices = [];
-          const stride = deck ? 4 : 2;
-          for (const { p, normal, height } of rows) {
-            const left = p.clone().addScaledVector(normal, width / 2);
-            const right = p.clone().addScaledVector(normal, -width / 2);
-            const top = height + (deck ? 0.03 : 0.08);
-            vertices.push(left.x, left.y, top, right.x, right.y, top);
-            if (deck) {
-              const bottom = Math.max(0, top - BRIDGE_THICKNESS);
-              vertices.push(left.x, left.y, bottom, right.x, right.y, bottom);
-            }
+        // Un seul maillage : le trait noir fait partie du tablier.
+        // Les surfaces ne se superposent plus (pas de conflit de profondeur).
+        const vertices = [];
+        const indices = [];
+        const colors = [new THREE.MeshBasicMaterial({
+          color: BRIDGE_DECK_COLOR, side: THREE.DoubleSide
+        }), new THREE.MeshBasicMaterial({
+          color: BRIDGE_ROAD_COLOR, side: THREE.DoubleSide
+        })];
+        const geometry = new THREE.BufferGeometry();
+        const half = BRIDGE_WIDTH / 2;
+        const lineHalf = BRIDGE_LINE_WIDTH / 2;
+        for (const { p, normal, height } of rows) {
+          const top = height + 0.03;
+          const bottom = Math.max(0, top - BRIDGE_THICKNESS);
+          for (const offset of [half, lineHalf, -lineHalf, -half]) {
+            vertices.push(p.x + normal.x * offset,
+              p.y + normal.y * offset, top);
           }
-          function quad(a, b, c, d) { indices.push(a, b, c, a, c, d); }
-          for (let i = 0; i < rows.length - 1; i++) {
-            const a = i * stride;
-            const b = a + stride;
-            quad(a, a + 1, b + 1, b);
-            if (deck) {
-              quad(a, b, b + 2, a + 2);
-              quad(a + 1, a + 3, b + 3, b + 1);
-              quad(a + 2, b + 2, b + 3, a + 3);
-            }
+          for (const offset of [half, -half]) {
+            vertices.push(p.x + normal.x * offset,
+              p.y + normal.y * offset, bottom);
           }
-          if (deck) {
-            quad(0, 2, 3, 1);
-            const a = (rows.length - 1) * stride;
-            quad(a, a + 1, a + 3, a + 2);
-          }
-          const geometry = new THREE.BufferGeometry();
-          geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
-          geometry.setIndex(indices);
-          const material = new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide });
-          bridgeScene.add(new THREE.Mesh(geometry, material));
         }
+        function quad(a, b, c, d, material = 0) {
+          geometry.addGroup(indices.length, 6, material);
+          indices.push(a, b, c, a, c, d);
+        }
+        for (let i = 0; i < rows.length - 1; i++) {
+          const a = i * 6;
+          const b = a + 6;
+          quad(a, a + 1, b + 1, b);
+          quad(a + 1, a + 2, b + 2, b + 1, 1);
+          quad(a + 2, a + 3, b + 3, b + 2);
+          quad(a, b, b + 4, a + 4);
+          quad(a + 3, a + 5, b + 5, b + 3);
+          quad(a + 4, b + 4, b + 5, a + 5);
+        }
+        function cap(a) {
+          const start = indices.length;
+          indices.push(a, a + 4, a + 1, a + 1, a + 4, a + 2,
+            a + 2, a + 4, a + 5, a + 2, a + 5, a + 3);
+          geometry.addGroup(start, 12, 0);
+        }
+        cap(0);
+        cap((rows.length - 1) * 6);
+        const groups = [...geometry.groups];
+        const ordered = [];
+        geometry.clearGroups();
+        for (let material = 0; material < colors.length; material++) {
+          const start = ordered.length;
+          for (const group of groups) {
+            if (group.materialIndex === material) {
+              ordered.push(...indices.slice(group.start, group.start + group.count));
+            }
+          }
+          geometry.addGroup(start, ordered.length - start, material);
+        }
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+        geometry.setIndex(ordered);
+        bridgeScene.add(new THREE.Mesh(geometry, colors));
+      }
 
-        makeStrip(BRIDGE_WIDTH, BRIDGE_DECK_COLOR, true);
-        makeStrip(BRIDGE_LINE_WIDTH, BRIDGE_ROAD_COLOR, false);
+      // Les tuiles vectorielles contiennent des fragments parfois redondants.
+      // On rapproche les fragments qui suivent le même axe et se recouvrent.
+      function mergeBridgeFragments(parts) {
+        const scale = bridgeOrigin.meterInMercatorCoordinateUnits();
+        const tolerance = 0.75;
+        const toLocal = c => {
+          const m = maplibregl.MercatorCoordinate.fromLngLat(c);
+          return new THREE.Vector2((m.x - bridgeOrigin.x) / scale,
+            (m.y - bridgeOrigin.y) / scale);
+        };
+        const toLngLat = p => {
+          const m = new maplibregl.MercatorCoordinate(
+            bridgeOrigin.x + p.x * scale, bridgeOrigin.y + p.y * scale, 0);
+          const ll = m.toLngLat();
+          return [ll.lng, ll.lat];
+        };
+        function measure(line) {
+          const distances = [0];
+          for (let i = 1; i < line.length; i++) {
+            distances.push(distances[i - 1] + line[i].distanceTo(line[i - 1]));
+          }
+          return distances;
+        }
+        function project(p, line, distances) {
+          let best = { error: Infinity, d: 0 };
+          for (let i = 1; i < line.length; i++) {
+            const v = line[i].clone().sub(line[i - 1]);
+            if (!v.lengthSq()) continue;
+            const t = THREE.MathUtils.clamp(p.clone().sub(line[i - 1]).dot(v) / v.lengthSq(), 0, 1);
+            const error = p.distanceTo(line[i - 1].clone().addScaledVector(v, t));
+            if (error < best.error) best = { error, d: distances[i - 1] + t * v.length() };
+          }
+          return best;
+        }
+        function merge(a, b) {
+          const da = measure(a);
+          const db = measure(b);
+          const la = da.at(-1);
+          const lb = db.at(-1);
+          const pa = b.map(p => project(p, a, da));
+          if (pa.every(p => p.error <= tolerance) &&
+              Math.abs(pa.at(-1).d - pa[0].d) >= lb * 0.8) return a;
+          const pb = a.map(p => project(p, b, db));
+          if (pb.every(p => p.error <= tolerance) &&
+              Math.abs(pb.at(-1).d - pb[0].d) >= la * 0.8) return b;
+          // Recouvrement à une extrémité : prolonger sans redessiner le recouvrement.
+          for (const x of [a, [...a].reverse()]) {
+            const dx = measure(x);
+            const lx = dx.at(-1);
+            for (const y of [b, [...b].reverse()]) {
+              const dy = measure(y);
+              const start = project(y[0], x, dx);
+              const end = project(x.at(-1), y, dy);
+              const overlap = lx - start.d;
+              if (start.error > tolerance || end.error > tolerance ||
+                  overlap < 1 || Math.abs(overlap - end.d) > 2 * tolerance ||
+                  end.d >= dy.at(-1) - tolerance) continue;
+              if (y.some((p, i) => dy[i] < end.d &&
+                  project(p, x, dx).error > tolerance)) continue;
+              return [...x, ...y.filter((p, i) => dy[i] > end.d + 0.05)];
+            }
+          }
+          return null;
+        }
+        const lines = parts.map(part => part.map(toLocal));
+        for (let i = 0; i < lines.length; i++) {
+          for (let j = i + 1; j < lines.length; j++) {
+            const combined = merge(lines[i], lines[j]);
+            if (!combined) continue;
+            lines[i] = combined;
+            lines.splice(j, 1);
+            i = -1;
+            break;
+          }
+        }
+        return lines.map(line => line.map(toLngLat));
       }
 
       function updateBridges() {
@@ -555,7 +661,9 @@
         const signature = JSON.stringify([...lines.keys()].sort());
         if (signature !== bridgeSignature) {
           clearBridges();
-          for (const coords of lines.values()) addBridgeMesh(coords);
+          for (const coords of mergeBridgeFragments([...lines.values()])) {
+            addBridgeMesh(coords);
+          }
           bridgeSignature = signature;
           map.triggerRepaint();
         }
